@@ -181,3 +181,21 @@ export async function loadAllProperties(): Promise<
 > {
   return await invoke("load_all_properties");
 }
+
+export interface ReconstructedInvoice {
+  title: string;
+  header_text: string;
+  table_text: string;
+  total_amount: string;
+  tva_amount: string;
+  date: string;
+  reference: string;
+}
+
+export async function reconstructInvoiceFromImage(
+  id: string
+): Promise<ReconstructedInvoice> {
+  return await invoke<ReconstructedInvoice>("reconstruct_invoice_from_image", {
+    id,
+  });
+}

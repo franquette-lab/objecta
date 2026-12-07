@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::sync::Mutex;
 use tauri::State;
 use crate::engine::ocr::extract_text_from_png;
+use crate::engine::ocr::extract_spatial_rows_from_png;
 use std::path::PathBuf;
 
 pub struct AppState {
@@ -434,4 +435,97 @@ pub fn load_all_properties(
 ) -> Result<std::collections::HashMap<String, std::collections::HashMap<String, String>>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.load_all_properties().map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+pub struct ReconstructedInvoice {
+    pub title: String,
+    pub header_text: String,
+    pub table_text: String,
+    pub total_amount: String,
+    pub tva_amount: String,
+    pub date: String,
+    pub reference: String,
+}
+
+#[tauri::command]
+pub async fn reconstruct_invoice_from_image(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ReconstructedInvoice, String> {
+    let (png_bytes, props) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let items = db.load_all_objects().map_err(|e| e.to_string())?;
+        let item = items
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or("Image introuvable")?;
+        let (_mime, bytes) = db.load_blob(&item.content).map_err(|e| e.to_string())?;
+        let p = db.get_properties(&id).unwrap_or_default();
+        (bytes, p)
+    };
+
+    let rows = tauri::async_runtime::spawn_blocking(move || {
+        extract_spatial_rows_from_png(&png_bytes).map_err(|e| format!("Erreur OCR spatial : {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut header_lines = Vec::new();
+    let mut table_lines = Vec::new();
+    let mut in_table = false;
+
+    for row in &rows {
+        let upper = row.to_uppercase();
+        if upper.contains("DESCRIPTION") || (upper.contains("PRIX") && upper.contains("TOTAL")) {
+            in_table = true;
+            table_lines.push(row.clone());
+            table_lines.push("------------------------------------------------------------".to_string());
+            continue;
+        }
+
+        if in_table {
+            if upper.contains("PAIEMENT") || upper.contains("MERCI") || upper.contains("CONDITIONS") {
+                in_table = false;
+                header_lines.push(row.clone());
+            } else {
+                table_lines.push(row.clone());
+            }
+        } else {
+            header_lines.push(row.clone());
+        }
+    }
+
+    let reference = props.get("reference").cloned().unwrap_or_default();
+    let date = props.get("date").cloned().unwrap_or_default();
+    let total_amount = props.get("montant").or_else(|| props.get("prix")).cloned().unwrap_or_else(|| "0".to_string());
+    let tva_amount = props.get("tva").cloned().unwrap_or_default();
+
+    let title = if !reference.is_empty() {
+        format!("Facture {}", reference)
+    } else {
+        "Facture reconstituée".to_string()
+    };
+
+    let mut header_summary = String::new();
+    if !reference.is_empty() { header_summary.push_str(&format!("Réf : {}\n", reference)); }
+    if !date.is_empty() { header_summary.push_str(&format!("Date : {}\n", date)); }
+    if let Some(email) = props.get("email") { header_summary.push_str(&format!("Email : {}\n", email)); }
+    if let Some(tel) = props.get("telephone") { header_summary.push_str(&format!("Tél : {}\n", tel)); }
+    header_summary.push_str("\n--- Détails ---\n");
+    header_summary.push_str(&header_lines.join("\n"));
+
+    Ok(ReconstructedInvoice {
+        title,
+        header_text: header_summary,
+        table_text: if table_lines.is_empty() {
+            rows.join("\n")
+        } else {
+            table_lines.join("\n")
+        },
+        total_amount,
+        tva_amount,
+        date,
+        reference,
+    })
 }

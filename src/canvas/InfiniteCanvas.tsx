@@ -24,6 +24,7 @@ interface InfiniteCanvasProps {
   onRestoreDocument: (items: ObjectaItem[]) => void;
   onExportReport: () => void;
   onCreateFormula: () => void;
+  onReconstructInvoice: (item: ObjectaItem) => void;
 }
 
 export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
@@ -42,6 +43,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onRestoreDocument,
   onExportReport,
   onCreateFormula,
+  onReconstructInvoice,
 }) => {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
@@ -812,6 +814,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         selectedItem={singleSelectedItem}
         onClose={() => setSelectedIds([])}
         onCreateTextFromOcr={(x, y, text) => onCreateItem(x, y, text)}
+        onReconstructInvoice={onReconstructInvoice}
       />
 
       {/* Panneau latéral Historique (Time Machine) */}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { InfiniteCanvas } from "./canvas/InfiniteCanvas";
+
 import {
   createNewDocumentDialog,
   deleteObject,
@@ -10,10 +11,12 @@ import {
   openDocumentDialog,
   pasteClipboardImage,
   pasteClipboardLink,
+  reconstructInvoiceFromImage,
   saveDocumentAsDialog,
   saveObject,
   setObjectProperty,
 } from "./services/tauriApi";
+
 import { ObjectaItem } from "./types/objecta";
 import "./App.css";
 
@@ -282,6 +285,91 @@ function App() {
     );
   };
 
+  const handleReconstructInvoice = async (sourceImage: ObjectaItem) => {
+    try {
+      const data = await reconstructInvoiceFromImage(sourceImage.id);
+      const baseX = sourceImage.x + sourceImage.width + 60;
+      const baseY = sourceImage.y;
+      const now = Date.now();
+
+      // 1. Bloc Texte En-tête & Coordonnées
+      const headerItem: ObjectaItem = {
+        id: crypto.randomUUID(),
+        object_type: "text",
+        x: baseX,
+        y: baseY,
+        width: 440,
+        height: 170,
+        content: data.header_text,
+        created_at: now,
+        updated_at: now,
+      };
+
+      // 2. Bloc Texte Tableau des Prestations
+      const tableItem: ObjectaItem = {
+        id: crypto.randomUUID(),
+        object_type: "text",
+        x: baseX,
+        y: baseY + 185,
+        width: 440,
+        height: 220,
+        content: data.table_text,
+        created_at: now,
+        updated_at: now,
+      };
+
+      // 3. Objet Formule KPI (Total TTC)
+      const totalFormulaItem: ObjectaItem = {
+        id: crypto.randomUUID(),
+        object_type: "formula",
+        x: baseX,
+        y: baseY + 420,
+        width: 240,
+        height: 110,
+        content: `=SUM(prix)`,
+        created_at: now,
+        updated_at: now,
+      };
+
+      // 4. Conteneur Groupe Intelligent
+      const groupItem: ObjectaItem = {
+        id: crypto.randomUUID(),
+        object_type: "group",
+        x: baseX - 20,
+        y: baseY - 52,
+        width: 480,
+        height: 605,
+        content: data.title,
+        created_at: now,
+        updated_at: now,
+      };
+
+      const newItems = [headerItem, tableItem, totalFormulaItem, groupItem];
+      setItems((prev) => [...prev, ...newItems]);
+      for (const it of newItems) {
+        await saveObject(it);
+      }
+
+      // Lie les 3 objets au groupe parent et attache les métadonnées extraites
+      await handleUpdateProperty(headerItem.id, "parent_id", groupItem.id);
+      await handleUpdateProperty(tableItem.id, "parent_id", groupItem.id);
+      await handleUpdateProperty(
+        totalFormulaItem.id,
+        "parent_id",
+        groupItem.id,
+      );
+
+      if (data.date)
+        await handleUpdateProperty(groupItem.id, "date", data.date);
+      if (data.reference)
+        await handleUpdateProperty(groupItem.id, "reference", data.reference);
+      if (data.total_amount)
+        await handleUpdateProperty(groupItem.id, "prix", data.total_amount);
+    } catch (err) {
+      alert("Erreur reconstitution facture : " + String(err));
+    }
+  };
+
   return (
     <InfiniteCanvas
       items={items}
@@ -303,6 +391,7 @@ function App() {
       }}
       onExportReport={handleExportReport}
       onCreateFormula={handleCreateFormula}
+      onReconstructInvoice={handleReconstructInvoice}
     />
   );
 }

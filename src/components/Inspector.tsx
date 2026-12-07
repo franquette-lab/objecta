@@ -10,12 +10,14 @@ interface InspectorProps {
   selectedItem: ObjectaItem | null;
   onClose: () => void;
   onCreateTextFromOcr: (x: number, y: number, text: string) => void;
+  onReconstructInvoice: (item: ObjectaItem) => void;
 }
 
 export const Inspector: React.FC<InspectorProps> = ({
   selectedItem,
   onClose,
   onCreateTextFromOcr,
+  onReconstructInvoice,
 }) => {
   const [author, setAuthor] = useState("");
   const [project, setProject] = useState("");
@@ -356,6 +358,22 @@ export const Inspector: React.FC<InspectorProps> = ({
             }}
           >
             ✨ Convertir en bloc texte éditable
+          </button>
+
+          <button
+            onClick={() => onReconstructInvoice(selectedItem)}
+            style={{
+              padding: "8px 12px",
+              borderRadius: 6,
+              border: "1px solid #3b82f6",
+              background: "#eff6ff",
+              color: "#1d4ed8",
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: "pointer",
+            }}
+          >
+            🧾 Reconstituer la facture (Groupe)
           </button>
         </div>
       )}
