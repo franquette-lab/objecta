@@ -1,0 +1,437 @@
+use crate::models::object::ObjectaItem;
+use crate::storage::database::{DocumentRevision, ObjectaDatabase};
+use arboard::Clipboard;
+use image::{ImageBuffer, RgbaImage};
+use std::io::Cursor;
+use std::sync::Mutex;
+use tauri::State;
+use crate::engine::ocr::extract_text_from_png;
+use std::path::PathBuf;
+
+pub struct AppState {
+    pub db: Mutex<ObjectaDatabase>,
+    pub current_path: Mutex<PathBuf>,
+}
+
+#[tauri::command]
+pub fn save_object(state: State<'_, AppState>, item: ObjectaItem) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_object(&item).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn load_objects(state: State<'_, AppState>) -> Result<Vec<ObjectaItem>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.load_all_objects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_blob(
+    state: State<'_, AppState>,
+    id: String,
+    mime_type: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.save_blob(&id, &mime_type, &data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn load_blob(state: State<'_, AppState>, id: String) -> Result<(String, Vec<u8>), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.load_blob(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_object(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_object(&id).map_err(|e| e.to_string())
+}
+
+
+#[tauri::command]
+pub async fn paste_clipboard_image(
+    state: State<'_, AppState>,
+    id: String,
+    blob_id: String,
+    x: f64,
+    y: f64,
+    now: i64,
+) -> Result<ObjectaItem, String> {
+    // Tout le traitement lourd (presse-papiers, PNG, OCR) tourne en arrière-plan
+    let (width, height, png_bytes, ocr_text) = tauri::async_runtime::spawn_blocking(move || {
+        let mut clipboard =
+            Clipboard::new().map_err(|e| format!("Erreur presse-papiers : {}", e))?;
+        let img_data = clipboard
+            .get_image()
+            .map_err(|_| "Aucune image trouvée dans le presse-papiers Windows".to_string())?;
+
+        let width = img_data.width as u32;
+        let height = img_data.height as u32;
+
+        let rgba_img: RgbaImage = ImageBuffer::from_raw(width, height, img_data.bytes.into_owned())
+            .ok_or("Impossible de convertir les pixels de l'image")?;
+
+        let mut png_bytes = Vec::new();
+        rgba_img
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .map_err(|e| format!("Erreur encodage PNG : {}", e))?;
+
+        let ocr_text = extract_text_from_png(&png_bytes).unwrap_or_default();
+        Ok::<_, String>((width, height, png_bytes, ocr_text))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let max_width = 480.0;
+    let ratio = if (width as f64) > max_width {
+        max_width / (width as f64)
+    } else {
+        1.0
+    };
+
+    let item = ObjectaItem {
+        id,
+        object_type: "image".to_string(),
+        x,
+        y,
+        width: (width as f64 * ratio).round(),
+        height: (height as f64 * ratio).round() + 22.0,
+        content: blob_id.clone(),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.save_blob(&blob_id, "image/png", &png_bytes)
+        .map_err(|e| e.to_string())?;
+    db.upsert_object(&item).map_err(|e| e.to_string())?;
+
+    if !ocr_text.trim().is_empty() {
+        let _ = db.save_ocr_text(&item.id, &ocr_text);
+    }
+
+    Ok(item)
+}
+
+
+#[tauri::command]
+pub async fn get_object_ocr(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let existing = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_ocr_text(&id).unwrap_or_default()
+    };
+
+    if !existing.trim().is_empty() {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let _ = db.save_ocr_text(&id, &existing);
+        return Ok(existing);
+    }
+    // 2. Sinon, récupère l'image PNG depuis SQLite et lance l'OCR maintenant
+    let png_bytes = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let items = db.load_all_objects().map_err(|e| e.to_string())?;
+        let item = items
+            .into_iter()
+            .find(|i| i.id == id)
+            .ok_or("Objet introuvable")?;
+        let (_mime, bytes) = db.load_blob(&item.content).map_err(|e| e.to_string())?;
+        bytes
+    };
+
+    let extracted = tauri::async_runtime::spawn_blocking(move || {
+        extract_text_from_png(&png_bytes).map_err(|e| format!("Erreur OCR Windows : {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // 3. Sauvegarde le résultat pour les prochains clics
+    if !extracted.trim().is_empty() {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let _ = db.save_ocr_text(&id, &extracted);
+    }
+
+    Ok(extracted)
+}
+
+#[tauri::command]
+pub fn search_objects(state: State<'_, AppState>, query: String) -> Result<Vec<String>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.search_objects(&query).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_object_properties(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_properties(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_object_property(
+    state: State<'_, AppState>,
+    id: String,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.set_property(&id, &key, &value).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LinkMetadata {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub is_internal: bool,
+}
+
+#[tauri::command]
+pub async fn paste_clipboard_link(
+    state: State<'_, AppState>,
+    id: String,
+    x: f64,
+    y: f64,
+    now: i64,
+) -> Result<Option<ObjectaItem>, String> {
+    // 1. Lit le texte du presse-papiers Windows
+    let clip_text = tauri::async_runtime::spawn_blocking(|| {
+        let mut clipboard = Clipboard::new().ok()?;
+        clipboard.get_text().ok()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let url = match clip_text {
+        Some(t) => t.trim().to_string(),
+        None => return Ok(None),
+    };
+
+    // Vérifie si le texte copié est bien une URL web ou un lien interne objecta://
+    let is_web = url.starts_with("http://") || url.starts_with("https://");
+    let is_internal = url.starts_with("objecta://");
+
+    if !is_web && !is_internal {
+        return Ok(None); // Ce n'est pas un lien, on laisse l'appelant gérer (image ou texte)
+    }
+
+    // 2. Récupère l'aperçu (titre + description)
+    let url_clone = url.clone();
+    let meta = tauri::async_runtime::spawn_blocking(move || {
+        if is_internal {
+            let target_id = url_clone.trim_start_matches("objecta://").to_string();
+            return LinkMetadata {
+                url: url_clone,
+                title: format!("Lien interne Objecta (#{})", &target_id[..target_id.len().min(8)]),
+                description: "Cliquez pour centrer la vue sur l'objet lié".to_string(),
+                is_internal: true,
+            };
+        }
+
+        // Récupération du titre HTML de la page web
+        let html = reqwest::blocking::Client::builder()
+            .user_agent("Mozilla/5.0 Objecta/0.1")
+            .timeout(std::time::Duration::from_secs(4))
+            .build()
+            .ok()
+            .and_then(|c| c.get(&url_clone).send().ok())
+            .and_then(|r| r.text().ok())
+            .unwrap_or_default();
+
+        let title = extract_html_tag(&html, "<title>", "</title>")
+            .unwrap_or_else(|| url_clone.clone());
+
+        LinkMetadata {
+            url: url_clone,
+            title,
+            description: "Lien web externe".to_string(),
+            is_internal: false,
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let content_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+
+    let item = ObjectaItem {
+        id,
+        object_type: "link".to_string(),
+        x,
+        y,
+        width: 320.0,
+        height: 120.0,
+        content: content_json,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_object(&item).map_err(|e| e.to_string())?;
+
+    Ok(Some(item))
+}
+
+fn extract_html_tag(html: &str, open: &str, close: &str) -> Option<String> {
+    let lower = html.to_lowercase();
+    let start = lower.find(open)? + open.len();
+    let end = lower[start..].find(close)? + start;
+    Some(html[start..end].trim().replace('\n', " "))
+}
+
+/// Renvoie le nom et le chemin du fichier .objecta actuellement ouvert
+#[tauri::command]
+pub fn get_current_file(state: State<'_, AppState>) -> Result<String, String> {
+    let path = state.current_path.lock().map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Ouvre (ou crée s'il n'existe pas) un fichier .objecta et renvoie tous ses objets
+#[tauri::command]
+pub fn open_document(state: State<'_, AppState>, path: String) -> Result<Vec<ObjectaItem>, String> {
+    let new_path = PathBuf::from(&path);
+    let new_db = ObjectaDatabase::open(&new_path).map_err(|e| e.to_string())?;
+    let items = new_db.load_all_objects().map_err(|e| e.to_string())?;
+
+    {
+        let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        *db_guard = new_db;
+    }
+    {
+        let mut path_guard = state.current_path.lock().map_err(|e| e.to_string())?;
+        *path_guard = new_path;
+    }
+
+    Ok(items)
+}
+
+/// Enregistre sous un nouveau fichier .objecta et bascule dessus
+#[tauri::command]
+pub fn save_document_as(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let target_path = PathBuf::from(&path);
+
+    {
+        let db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        db_guard.save_as(&target_path).map_err(|e| e.to_string())?;
+    }
+
+    // Bascule la connexion active sur le nouveau fichier sauvegardé
+    let new_db = ObjectaDatabase::open(&target_path).map_err(|e| e.to_string())?;
+    {
+        let mut db_guard = state.db.lock().map_err(|e| e.to_string())?;
+        *db_guard = new_db;
+    }
+    {
+        let mut path_guard = state.current_path.lock().map_err(|e| e.to_string())?;
+        *path_guard = target_path;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn create_revision(
+    state: State<'_, AppState>,
+    id: String,
+    label: String,
+    now: i64,
+) -> Result<DocumentRevision, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.create_revision(&id, &label, now).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_revisions(state: State<'_, AppState>) -> Result<Vec<DocumentRevision>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_revisions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn restore_revision(
+    state: State<'_, AppState>,
+    revision_id: String,
+) -> Result<Vec<ObjectaItem>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.restore_revision(&revision_id).map_err(|e| e.to_string())
+}
+
+
+
+#[tauri::command]
+pub fn export_markdown_report(
+    state: State<'_, AppState>,
+    target_path: String,
+) -> Result<String, String> {
+    let doc_title = {
+        let path_guard = state.current_path.lock().map_err(|e| e.to_string())?;
+        path_guard
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Document")
+            .to_string()
+    };
+
+    let target = std::path::PathBuf::from(&target_path);
+    let is_pdf = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+
+    if is_pdf {
+        let html = {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            db.export_html(&doc_title).map_err(|e| e.to_string())?
+        };
+
+        let temp_html = std::env::temp_dir().join(format!("objecta_export_{}.html", std::process::id()));
+        std::fs::write(&temp_html, html)
+            .map_err(|e| format!("Erreur préparation HTML : {}", e))?;
+
+        let edge_paths = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ];
+
+        let edge_exe = edge_paths
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .ok_or("Microsoft Edge introuvable pour la génération PDF")?;
+
+        let output = std::process::Command::new(edge_exe)
+            .args([
+                "--headless",
+                "--disable-gpu",
+                "--no-pdf-header-footer",
+                &format!("--print-to-pdf={}", target.to_string_lossy()),
+                &format!("file:///{}", temp_html.to_string_lossy().replace('\\', "/")),
+            ])
+            .output()
+            .map_err(|e| format!("Erreur exécution Edge : {}", e))?;
+
+        let _ = std::fs::remove_file(&temp_html);
+
+        if !output.status.success() {
+            return Err("Échec de la génération du fichier PDF".to_string());
+        }
+    } else {
+        let markdown = {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            db.export_markdown(&doc_title).map_err(|e| e.to_string())?
+        };
+
+        std::fs::write(&target, markdown)
+            .map_err(|e| format!("Erreur écriture Markdown : {}", e))?;
+    }
+
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn load_all_properties(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, std::collections::HashMap<String, String>>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.load_all_properties().map_err(|e| e.to_string())
+}
