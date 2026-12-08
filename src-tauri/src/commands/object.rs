@@ -661,27 +661,9 @@ pub async fn create_document_replica(
         updated_at: now,
     };
 
+        // Enregistre l'objet reconstruit dans la base de données SQLite
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.upsert_object(&replica_item).map_err(|e| e.to_string())?;
-
-    // Enregistre les métadonnées sémantiques dans `properties` (exploitable par =SUM(prix) et l'Inspecteur)
-    if !payload.metadata.invoice_number.is_empty() {
-        let _ = db.set_property(&new_id, "reference", &payload.metadata.invoice_number);
-    }
-    if !payload.metadata.date.is_empty() {
-        let _ = db.set_property(&new_id, "date", &payload.metadata.date);
-    }
-    if payload.metadata.vat > 0.0 {
-        let _ = db.set_property(&new_id, "tva", &payload.metadata.vat.to_string());
-    }
-    if payload.metadata.total > 0.0 {
-        let total_str = payload.metadata.total.to_string();
-        let _ = db.set_property(&new_id, "prix", &total_str);
-        let _ = db.set_property(&new_id, "montant", &total_str);
-    }
-
-    // Retire le prix en double de l'image source pour éviter un double comptage dans =SUM(prix)
-    let _ = db.set_property(&source_image_id, "prix", "");
 
     Ok(replica_item)
 }

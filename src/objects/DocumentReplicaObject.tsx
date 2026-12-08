@@ -3,12 +3,12 @@ import React, { useEffect, useRef, useState } from "react";
 interface LayoutItem {
   id: string;
   bounds: { x: number; y: number; width: number; height: number };
-  kind: "text" | "rectangle" | "line" | "table";
+  confidence?: number;
+  kind: "text" | "table";
   content?: string;
-  semanticType?: string;
   columns?: string[];
+  colWidths?: number[];
   rows?: string[][];
-  thickness?: number;
   style: {
     fontFamily: string;
     fontSize: number;
@@ -26,15 +26,6 @@ interface DocumentReplicaPayload {
   version: number;
   documentType: string;
   canvas: { width: number; height: number };
-  metadata: {
-    invoiceNumber: string;
-    date: string;
-    customer: string;
-    supplier: string;
-    subtotal: number;
-    vat: number;
-    total: number;
-  };
   items: LayoutItem[];
 }
 
@@ -50,7 +41,12 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(1);
   const [selectedSubId, setSelectedSubId] = useState<string | null>(null);
-  const [editingSubId, setEditingSubId] = useState<string | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [editingCell, setEditingCell] = useState<{
+    tableId: string;
+    row: number;
+    col: number;
+  } | null>(null);
 
   let doc: DocumentReplicaPayload | null = null;
   try {
@@ -59,7 +55,6 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
     doc = null;
   }
 
-  // Adapte automatiquement l'échelle du rendu 2D à la taille du cadre sur le canvas
   useEffect(() => {
     if (!containerRef.current || !doc?.canvas.width) return;
     const observer = new ResizeObserver((entries) => {
@@ -75,14 +70,16 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
   }, [doc?.canvas.width]);
 
   if (!doc) {
-    return <div style={{ padding: 12, color: "#ef4444" }}>Document invalide</div>;
+    return (
+      <div style={{ padding: 12, color: "#ef4444" }}>Document invalide</div>
+    );
   }
 
   const handleTextUpdate = (itemId: string, newText: string) => {
     const updated: DocumentReplicaPayload = {
       ...doc!,
       items: doc!.items.map((it) =>
-        it.id === itemId ? { ...it, content: newText } : it
+        it.id === itemId ? { ...it, content: newText } : it,
       ),
     };
     onChange(JSON.stringify(updated));
@@ -92,14 +89,14 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
     itemId: string,
     rowIdx: number,
     colIdx: number,
-    val: string
+    val: string,
   ) => {
     const updated: DocumentReplicaPayload = {
       ...doc!,
       items: doc!.items.map((it) => {
         if (it.id !== itemId || !it.rows) return it;
         const nextRows = it.rows.map((r, ri) =>
-          ri === rowIdx ? r.map((c, ci) => (ci === colIdx ? val : c)) : r
+          ri === rowIdx ? r.map((c, ci) => (ci === colIdx ? val : c)) : r,
         );
         return { ...it, rows: nextRows };
       }),
@@ -112,7 +109,8 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
       ref={containerRef}
       onMouseDown={() => {
         setSelectedSubId(null);
-        setEditingSubId(null);
+        setEditingTextId(null);
+        setEditingCell(null);
       }}
       style={{
         width: "100%",
@@ -124,7 +122,6 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
         borderBottomRightRadius: 6,
       }}
     >
-      {/* Calque 2D mis à l'échelle exacte de l'original */}
       <div
         style={{
           width: doc.canvas.width,
@@ -137,7 +134,6 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
       >
         {doc.items.map((el) => {
           const isSubSelected = selectedSubId === el.id;
-          const isSubEditing = editingSubId === el.id;
 
           if (el.kind === "table") {
             return (
@@ -152,29 +148,38 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                   left: el.bounds.x,
                   top: el.bounds.y,
                   width: el.bounds.width,
-                  outline: isSubSelected ? "2px solid #2563eb" : "none",
+                  outline: isSubSelected ? "1.5px dashed #3b82f6" : "none",
                 }}
               >
                 <table
                   style={{
                     width: "100%",
                     borderCollapse: "collapse",
+                    tableLayout: "fixed",
                     fontFamily: el.style.fontFamily,
                     fontSize: el.style.fontSize,
                     color: el.style.color,
                   }}
                 >
+                  {el.colWidths && el.colWidths.length > 0 && (
+                    <colgroup>
+                      {el.colWidths.map((wPct, wi) => (
+                        <col key={wi} style={{ width: `${wPct}%` }} />
+                      ))}
+                    </colgroup>
+                  )}
+
                   {el.columns && el.columns.length > 0 && (
                     <thead>
-                      <tr style={{ background: "#f1f5f9" }}>
+                      <tr style={{ background: "#0f172a", color: "#ffffff" }}>
                         {el.columns.map((col, ci) => (
                           <th
                             key={ci}
                             style={{
-                              borderBottom: "2px solid #0f172a",
-                              padding: "6px 8px",
+                              padding: "8px 10px",
                               textAlign: ci === 0 ? "left" : "right",
                               fontWeight: 700,
+                              whiteSpace: "nowrap",
                             }}
                           >
                             {col}
@@ -183,54 +188,96 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                       </tr>
                     </thead>
                   )}
+
                   <tbody>
                     {(el.rows || []).map((row, ri) => {
-                      const isTotalRow = row
-                        .join(" ")
-                        .toUpperCase()
-                        .includes("TOTAL");
+                      const rowUpper = row.join(" ").toUpperCase();
+                      const isTotalRow =
+                        rowUpper.includes("TOTAL") &&
+                        !rowUpper.includes("SOUS");
+                      const isSubTotalOrVat =
+                        rowUpper.includes("SOUS") || rowUpper.includes("TVA");
+
                       return (
                         <tr
                           key={ri}
                           style={{
-                            background: isTotalRow ? "#0f172a" : "transparent",
-                            color: isTotalRow ? "#ffffff" : "#0f172a",
-                            fontWeight: isTotalRow ? 700 : 400,
+                            background: isTotalRow ? "#0f172a" : "#ffffff",
+                            color: isTotalRow ? "#ffffff" : "#1e293b",
+                            fontWeight:
+                              isTotalRow || isSubTotalOrVat ? 700 : 400,
+                            borderBottom: isSubTotalOrVat
+                              ? "none"
+                              : "1px solid #cbd5e1",
                           }}
                         >
-                          {row.map((cell, ci) => (
-                            <td
-                              key={ci}
-                              style={{
-                                borderBottom: "1px solid #e2e8f0",
-                                padding: "4px 6px",
-                              }}
-                            >
-                              <input
-                                type="text"
-                                value={cell}
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onChange={(e) =>
-                                  handleTableCellUpdate(
-                                    el.id,
-                                    ri,
-                                    ci,
-                                    e.target.value
-                                  )
-                                }
-                                style={{
-                                  width: "100%",
-                                  border: "none",
-                                  outline: "none",
-                                  background: "transparent",
-                                  color: "inherit",
-                                  fontWeight: "inherit",
-                                  fontSize: "inherit",
-                                  textAlign: ci === 0 ? "left" : "right",
+                          {row.map((cell, ci) => {
+                            const isCellEditing =
+                              editingCell?.tableId === el.id &&
+                              editingCell?.row === ri &&
+                              editingCell?.col === ci;
+
+                            return (
+                              <td
+                                key={ci}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingCell({
+                                    tableId: el.id,
+                                    row: ri,
+                                    col: ci,
+                                  });
                                 }}
-                              />
-                            </td>
-                          ))}
+                                title="Double-clic pour éditer la cellule"
+                                style={{
+                                  padding: "7px 10px",
+                                  textAlign: ci === 0 ? "left" : "right",
+                                  whiteSpace: ci === 0 ? "normal" : "nowrap",
+                                  cursor: "text",
+                                }}
+                              >
+                                {isCellEditing ? (
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={cell}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onChange={(e) =>
+                                      handleTableCellUpdate(
+                                        el.id,
+                                        ri,
+                                        ci,
+                                        e.target.value,
+                                      )
+                                    }
+                                    onBlur={() => setEditingCell(null)}
+                                    onKeyDown={(e) => {
+                                      if (
+                                        e.key === "Enter" ||
+                                        e.key === "Escape"
+                                      ) {
+                                        setEditingCell(null);
+                                      }
+                                    }}
+                                    style={{
+                                      width: "100%",
+                                      padding: "2px 4px",
+                                      border: "1px solid #3b82f6",
+                                      borderRadius: 3,
+                                      background: "#ffffff",
+                                      color: "#0f172a",
+                                      fontSize: "inherit",
+                                      fontWeight: "inherit",
+                                      textAlign: ci === 0 ? "left" : "right",
+                                      outline: "none",
+                                    }}
+                                  />
+                                ) : (
+                                  <span>{cell}</span>
+                                )}
+                              </td>
+                            );
+                          })}
                         </tr>
                       );
                     })}
@@ -239,7 +286,9 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
               </div>
             );
           }
-          // Rendu d'un bloc Texte positionné au pixel près
+          // Rendu texte pur sans champ HTML visible tant qu'il n'y a pas de double-clic
+          const isTextEditing = editingTextId === el.id;
+
           return (
             <div
               key={el.id}
@@ -249,13 +298,9 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
               }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
-                setEditingSubId(el.id);
+                setEditingTextId(el.id);
               }}
-              title={
-                el.semanticType
-                  ? `Type détecté : ${el.semanticType} (Double-clic pour éditer)`
-                  : "Double-clic pour éditer ce texte"
-              }
+              title={`Confiance OCR : ${Math.round((el.confidence || 0.98) * 100)}% (Double-clic pour éditer)`}
               style={{
                 position: "absolute",
                 left: el.bounds.x,
@@ -269,28 +314,23 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                 textDecoration: el.style.underline ? "underline" : "none",
                 color: el.style.color,
                 textAlign: el.style.align,
-                outline: isSubSelected
-                  ? "1.5px dashed #3b82f6"
-                  : el.semanticType
-                    ? "1px dotted #94a3b8"
-                    : "none",
-                borderRadius: 3,
-                padding: "1px 3px",
+                outline: isSubSelected ? "1.5px dashed #3b82f6" : "none",
+                borderRadius: 2,
                 cursor: "text",
                 whiteSpace: "pre-wrap",
               }}
             >
-              {isSubEditing ? (
+              {isTextEditing ? (
                 <input
                   type="text"
                   autoFocus
                   value={el.content || ""}
                   onMouseDown={(e) => e.stopPropagation()}
                   onChange={(e) => handleTextUpdate(el.id, e.target.value)}
-                  onBlur={() => setEditingSubId(null)}
+                  onBlur={() => setEditingTextId(null)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === "Escape") {
-                      setEditingSubId(null);
+                      setEditingTextId(null);
                     }
                   }}
                   style={{
@@ -298,7 +338,7 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                     fontWeight: "inherit",
                     fontFamily: "inherit",
                     color: "#0f172a",
-                    background: "#eff6ff",
+                    background: "#ffffff",
                     border: "1px solid #3b82f6",
                     borderRadius: 3,
                     padding: "0 4px",
@@ -307,7 +347,7 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                   }}
                 />
               ) : (
-                el.content
+                <span>{el.content}</span>
               )}
             </div>
           );

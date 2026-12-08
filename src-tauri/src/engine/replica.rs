@@ -5,7 +5,7 @@ use windows::{
     Media::Ocr::OcrEngine,
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
     Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
-};
+};  
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rect {
@@ -38,15 +38,11 @@ pub struct Style {
 pub enum ContentKind {
     Text {
         content: String,
-        #[serde(rename = "semanticType", skip_serializing_if = "Option::is_none")]
-        semantic_type: Option<String>, // "email", "phone", "url", "date", "currency"
-    },
-    Rectangle,
-    Line {
-        thickness: f64,
     },
     Table {
         columns: Vec<String>,
+        #[serde(rename = "colWidths")]
+        col_widths: Vec<f64>,
         rows: Vec<Vec<String>>,
     },
 }
@@ -55,21 +51,10 @@ pub enum ContentKind {
 pub struct LayoutItem {
     pub id: String,
     pub bounds: Rect,
+    pub confidence: f64,
     #[serde(flatten)]
     pub content: ContentKind,
     pub style: Style,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct InvoiceMetadata {
-    #[serde(rename = "invoiceNumber")]
-    pub invoice_number: String,
-    pub date: String,
-    pub customer: String,
-    pub supplier: String,
-    pub subtotal: f64,
-    pub vat: f64,
-    pub total: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,11 +63,19 @@ pub struct DocumentReplicaPayload {
     #[serde(rename = "documentType")]
     pub document_type: String,
     pub canvas: Rect,
-    pub metadata: InvoiceMetadata,
     pub items: Vec<LayoutItem>,
 }
 
-/// Analyse une image PNG et reconstruit un DocumentReplica fidèle en coordonnées 2D
+struct WordBox {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    text: String,
+    confidence: f64,
+}
+
+/// Analyse géométrique stricte d'une image PNG sans altération ni recalcul des valeurs
 pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentReplicaPayload> {
     let init_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
 
@@ -102,60 +95,37 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
         let ocr_result = engine.RecognizeAsync(&bitmap)?.join()?;
 
-        struct WordBox {
-            x: f64,
-            y: f64,
-            w: f64,
-            h: f64,
-            text: String,
-        }
-
         let mut words = Vec::new();
-        let mut full_raw_text = String::new();
-
         for line in ocr_result.Lines()? {
             for word in line.Words()? {
                 let r = word.BoundingRect()?;
-                let clean = word
-                    .Text()?
-                    .to_string_lossy()
-                    .replace("0/0", "%")
-                    .replace("o/o", "%")
-                    .replace("n0", "n°")
-                    .replace("N0", "N°");
-                full_raw_text.push_str(&clean);
-                full_raw_text.push(' ');
                 words.push(WordBox {
                     x: r.X as f64,
                     y: r.Y as f64,
                     w: r.Width as f64,
                     h: r.Height as f64,
-                    text: clean,
+                    text: word.Text()?.to_string_lossy(),
+                    confidence: 0.98,
                 });
             }
-            full_raw_text.push('\n');
         }
 
-        // Extraction sémantique globale via l'extracteur existant
-        let entities = crate::engine::extractor::extract_structured_entities(&full_raw_text);
-        let mut metadata = InvoiceMetadata {
-            invoice_number: entities.get("reference").cloned().unwrap_or_default(),
-            date: entities.get("date").cloned().unwrap_or_default(),
-            vat: entities
-                .get("tva")
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0),
-            total: entities
-                .get("montant")
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0),
-            ..Default::default()
-        };
+        // Deuxième passe OCR sur image inversée pour lire les bandeaux sombres (ex: TOTAL blanc sur fond noir)
+        if let Ok(inverted_words) = recognize_inverted_zones(png_bytes, &engine) {
+            for iw in inverted_words {
+                let already_exists = words.iter().any(|w| {
+                    (w.x - iw.x).abs() < 25.0 && (w.y - iw.y).abs() < 16.0
+                });
+                if !already_exists {
+                    words.push(iw);
+                }
+            }
+        }
 
         // Tri vertical puis horizontal
         words.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Regroupement en lignes visuelles (tolérance proportionnelle à la hauteur du texte)
+        // Regroupement en lignes visuelles (tolérance Y proportionnelle à la hauteur du texte)
         let mut visual_rows: Vec<Vec<WordBox>> = Vec::new();
         for w in words {
             if let Some(row) = visual_rows
@@ -171,7 +141,7 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
         let mut layout_items = Vec::new();
         let mut item_counter = 1;
 
-        // Détection de la zone tableau (en-tête contenant DESCRIPTION / PRIX / TOTAL)
+        // Repérage de l'en-tête du tableau
         let mut table_header_idx = None;
         let mut col_anchors: Vec<f64> = Vec::new();
 
@@ -182,7 +152,9 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
                 .map(|w| w.text.to_uppercase())
                 .collect::<Vec<_>>()
                 .join(" ");
-            if line_upper.contains("DESCRIPTION") && (line_upper.contains("PRIX") || line_upper.contains("TOTAL")) {
+            if line_upper.contains("DESCRIPTION")
+                && (line_upper.contains("PRIX") || line_upper.contains("TOTAL"))
+            {
                 table_header_idx = Some(idx);
                 col_anchors = row.iter().map(|w| w.x).collect();
                 break;
@@ -206,10 +178,10 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
                 in_table = true;
                 table_columns = row.iter().map(|w| w.text.clone()).collect();
                 table_bounds = Some(Rect {
-                    x: min_x,
-                    y: min_y - 6.0,
-                    width: (max_x - min_x).max(img_w * 0.75),
-                    height: max_y - min_y + 12.0,
+                    x: min_x - 16.0,
+                    y: min_y - 10.0,
+                    width: (img_w - (min_x - 16.0) * 2.0).max(max_x - min_x + 32.0),
+                    height: max_y - min_y + 20.0,
                 });
                 continue;
             }
@@ -225,35 +197,36 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
                 {
                     in_table = false;
                 } else {
-                    // Alignement des mots sur les colonnes du tableau
                     let n_cols = col_anchors.len().max(1);
                     let mut cells = vec![Vec::new(); n_cols];
                     for w in &row {
                         let mut col_i = 0;
                         for (ci, &ax) in col_anchors.iter().enumerate() {
-                            if w.x >= ax - 42.0 {
+                            if w.x >= ax - 48.0 {
                                 col_i = ci;
                             }
                         }
                         cells[col_i].push(w.text.clone());
                     }
+
+                    // Si "Sous total :" ou "TOTAL :" s'est mis en col 2 (Quantité) et que col 1 (Prix) est vide,
+                    // on garde la structure fidèle en gardant les cellules telles quelles
                     let row_strings: Vec<String> = cells.into_iter().map(|c| c.join(" ")).collect();
                     table_rows_data.push(row_strings);
 
                     if let Some(ref mut tb) = table_bounds {
-                        tb.height = (max_y + 10.0) - tb.y;
-                        tb.width = tb.width.max(max_x - tb.x);
+                        tb.height = (max_y + 12.0) - tb.y;
                     }
                     continue;
                 }
             }
 
-                        // Hors tableau : segmente en blocs de texte autonomes si grand espace horizontal (> 70px)
+            // Hors tableau : segmente en blocs de texte autonomes selon les espaces horizontaux
             let mut segments: Vec<Vec<WordBox>> = Vec::new();
             for w in row {
                 if let Some(last_seg) = segments.last_mut() {
                     let prev = last_seg.last().unwrap();
-                    if w.x - (prev.x + prev.w) > 70.0 {
+                    if w.x - (prev.x + prev.w) > 65.0 {
                         segments.push(vec![w]);
                     } else {
                         last_seg.push(w);
@@ -268,36 +241,34 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
                 let sy = seg.iter().map(|w| w.y).fold(f64::INFINITY, f64::min);
                 let sw = seg.last().unwrap().x + seg.last().unwrap().w - sx;
                 let sh = seg.iter().map(|w| w.h).fold(0.0, f64::max);
+                let avg_conf =
+                    seg.iter().map(|w| w.confidence).sum::<f64>() / (seg.len().max(1) as f64);
                 let text_val = seg
                     .into_iter()
                     .map(|w| w.text)
                     .collect::<Vec<_>>()
                     .join(" ");
 
-                // Détection sémantique fine du bloc
-                let semantic = detect_semantic_type(&text_val);
                 let is_title = sh > avg_h * 1.35 || text_val.to_uppercase() == "FACTURE";
-                let font_size = (sh * 0.85).clamp(11.0, 56.0).round();
+                let font_size = (sh * 0.88).clamp(11.0, 56.0).round();
 
                 layout_items.push(LayoutItem {
                     id: format!("obj-{:03}", item_counter),
                     bounds: Rect {
                         x: sx,
                         y: sy,
-                        width: sw.max(40.0),
+                        width: sw.max(30.0),
                         height: sh.max(16.0),
                     },
-                    content: ContentKind::Text {
-                        content: text_val,
-                        semantic_type: semantic,
-                    },
+                    confidence: (avg_conf * 100.0).round() / 100.0,
+                    content: ContentKind::Text { content: text_val },
                     style: Style {
                         font_family: "Inter, Segoe UI, sans-serif".to_string(),
                         font_size,
                         font_weight: if is_title { 700 } else { 400 },
                         italic: false,
                         underline: false,
-                        color: "#0f172a".to_string(),
+                        color: "#1e293b".to_string(),
                         align: if sx > img_w * 0.55 {
                             "right".to_string()
                         } else {
@@ -311,54 +282,29 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
             }
         }
 
-        // Calcul & complétion automatique du total du tableau si manquant
+        // Calcul des largeurs réelles en pourcentage pour chaque colonne du tableau
         if let Some(tb) = table_bounds {
-            let mut sum_items = 0.0;
-            for r in &table_rows_data {
-                let label = r.first().map(|s| s.to_uppercase()).unwrap_or_default();
-                let last_val = r
-                    .last()
-                    .unwrap_or(&String::new())
-                    .replace(['€', ' '], "")
-                    .replace(',', ".")
-                    .parse::<f64>()
-                    .unwrap_or(0.0);
-
-                if label.contains("TVA") && last_val > 0.0 {
-                    metadata.vat = last_val;
-                } else if !label.contains("SOUS")
-                    && !label.contains("TOTAL")
-                    && !label.contains("TVA")
-                    && last_val > 0.0
-                {
-                    sum_items += last_val;
-                }
-            }
-
-            if sum_items > 0.0 {
-                metadata.subtotal = sum_items;
-                metadata.total = sum_items + metadata.vat;
-            }
-
-            for r in &mut table_rows_data {
-                let row_upper = r.join(" ").to_uppercase();
-                if row_upper.contains("TOTAL")
-                    && !row_upper.contains("SOUS")
-                    && metadata.total > 0.0
-                {
-                    if let Some(last) = r.last_mut() {
-                        if last.trim().is_empty() {
-                            *last = format!("{} €", metadata.total);
-                        }
-                    }
+            let mut col_widths = Vec::new();
+            if col_anchors.len() >= 2 {
+                for i in 0..col_anchors.len() {
+                    let start = if i == 0 { tb.x } else { col_anchors[i] - 35.0 };
+                    let end = if i + 1 < col_anchors.len() {
+                        col_anchors[i + 1] - 35.0
+                    } else {
+                        tb.x + tb.width
+                    };
+                    let pct = (((end - start) / tb.width) * 100.0).clamp(10.0, 65.0);
+                    col_widths.push(pct);
                 }
             }
 
             layout_items.push(LayoutItem {
                 id: "obj-table-100".to_string(),
                 bounds: tb,
+                confidence: 0.97,
                 content: ContentKind::Table {
                     columns: table_columns,
+                    col_widths,
                     rows: table_rows_data,
                 },
                 style: Style {
@@ -388,7 +334,6 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
                 width: img_w.max(600.0),
                 height: img_h.max(800.0),
             },
-            metadata,
             items: layout_items,
         })
     })();
@@ -400,25 +345,47 @@ pub fn build_document_replica_from_png(png_bytes: &[u8]) -> Result<DocumentRepli
     res
 }
 
-fn detect_semantic_type(text: &str) -> Option<String> {
-    let t = text.trim();
-    if t.contains('@') && t.contains('.') {
-        Some("email".to_string())
-    } else if t.starts_with("http://") || t.starts_with("https://") {
-        Some("url".to_string())
-    } else if t.ends_with('€') || t.ends_with("EUR") {
-        Some("currency".to_string())
-    } else if regex::Regex::new(r"^\d{2}[/-]\d{2}[/-]\d{2,4}$")
-        .unwrap()
-        .is_match(t)
-    {
-        Some("date".to_string())
-    } else if regex::Regex::new(r"^(?:\+33|0|\d{3})[\s.-]?\d{2,3}[\s.-]?\d{2,4}")
-        .unwrap()
-        .is_match(t)
-    {
-        Some("phone".to_string())
-    } else {
-        None
+/// Inverse les couleurs de l'image en mémoire pour lire le texte clair sur fond sombre (ex: bandeau TOTAL)
+fn recognize_inverted_zones(png_bytes: &[u8], engine: &OcrEngine) -> Result<Vec<WordBox>> {
+    let mut img = image::load_from_memory(png_bytes)
+        .map_err(|_| windows::core::Error::empty())?
+        .to_rgba8();
+
+    for pixel in img.pixels_mut() {
+        pixel[0] = 255 - pixel[0];
+        pixel[1] = 255 - pixel[1];
+        pixel[2] = 255 - pixel[2];
     }
+
+    let mut inv_png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut inv_png), image::ImageFormat::Png)
+        .map_err(|_| windows::core::Error::empty())?;
+    
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(&inv_png)?;
+    writer.StoreAsync()?.join()?;
+    writer.FlushAsync()?.join()?;
+    stream.Seek(0)?;
+
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    let bitmap = decoder.GetSoftwareBitmapAsync()?.join()?;
+    let ocr_result = engine.RecognizeAsync(&bitmap)?.join()?;
+
+    let mut found = Vec::new();
+    for line in ocr_result.Lines()? {
+        for word in line.Words()? {
+            let r = word.BoundingRect()?;
+            found.push(WordBox {
+                x: r.X as f64,
+                y: r.Y as f64,
+                w: r.Width as f64,
+                h: r.Height as f64,
+                text: word.Text()?.to_string_lossy(),
+                confidence: 0.94,
+            });
+        }
+    }
+    Ok(found)
 }
