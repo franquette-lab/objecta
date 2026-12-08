@@ -615,11 +615,11 @@ pub async fn reconstruct_invoice_from_image(
 pub async fn create_document_replica(
     state: State<'_, AppState>,
     source_image_id: String,
-    new_id: String,
+    _new_id: String,
     x: f64,
     y: f64,
     now: i64,
-) -> Result<ObjectaItem, String> {
+) -> Result<Vec<ObjectaItem>, String> {
     let png_bytes = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let items = db.load_all_objects().map_err(|e| e.to_string())?;
@@ -631,39 +631,46 @@ pub async fn create_document_replica(
         bytes
     };
 
-    let payload = tauri::async_runtime::spawn_blocking(move || {
-        crate::engine::replica::build_document_replica_from_png(&png_bytes)
-            .map_err(|e| format!("Erreur reconstruction document : {}", e))
+    let decomposed = tauri::async_runtime::spawn_blocking(move || {
+        crate::engine::replica::decompose_image_to_objects(&png_bytes, x, y)
+            .map_err(|e| format!("Erreur décomposition document : {}", e))
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    // Échelle d'affichage confortable sur le canvas (largeur ~ 560px)
-    let scale = if payload.canvas.width > 0.0 {
-        560.0 / payload.canvas.width
-    } else {
-        1.0
-    };
-    let display_w = (payload.canvas.width * scale).round();
-    let display_h = (payload.canvas.height * scale).round() + 26.0;
+    // Génère un identifiant unique persistant pour chaque objet et sous-groupe
+    let mut id_map = std::collections::HashMap::new();
+    for d in &decomposed {
+        id_map.insert(d.temp_id.clone(), format!("{}-{}", now, d.temp_id));
+    }
 
-    let content_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-
-    let replica_item = ObjectaItem {
-        id: new_id.clone(),
-        object_type: "document_replica".to_string(),
-        x,
-        y,
-        width: display_w,
-        height: display_h,
-        content: content_json,
-        created_at: now,
-        updated_at: now,
-    };
-
-        // Enregistre l'objet reconstruit dans la base de données SQLite
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.upsert_object(&replica_item).map_err(|e| e.to_string())?;
+    let mut created_items = Vec::new();
 
-    Ok(replica_item)
+    for d in decomposed {
+        let real_id = id_map.get(&d.temp_id).cloned().unwrap_or_default();
+        let obj = ObjectaItem {
+            id: real_id.clone(),
+            object_type: d.object_type,
+            x: d.x,
+            y: d.y,
+            width: d.width,
+            height: d.height,
+            content: d.content,
+            created_at: now,
+            updated_at: now,
+        };
+
+        db.upsert_object(&obj).map_err(|e| e.to_string())?;
+
+        if let Some(parent_temp) = d.parent_temp_id {
+            if let Some(real_parent_id) = id_map.get(&parent_temp) {
+                let _ = db.set_property(&real_id, "parent_id", real_parent_id);
+            }
+        }
+
+        created_items.push(obj);
+    }
+
+    Ok(created_items)
 }
