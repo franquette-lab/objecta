@@ -4,8 +4,10 @@ interface LayoutItem {
   id: string;
   bounds: { x: number; y: number; width: number; height: number };
   confidence?: number;
-  kind: "text" | "table";
+  kind: "text" | "table" | "image-fragment";
   content?: string;
+  sourceArea?: { x: number; y: number; width: number; height: number };
+  dataUrl?: string;
   columns?: string[];
   colWidths?: number[];
   rows?: string[][];
@@ -21,7 +23,6 @@ interface LayoutItem {
     border?: string;
   };
 }
-
 interface DocumentReplicaPayload {
   version: number;
   documentType: string;
@@ -134,6 +135,27 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
       >
         {doc.items.map((el) => {
           const isSubSelected = selectedSubId === el.id;
+
+          if (el.kind === "image-fragment" && el.dataUrl) {
+            return (
+              <img
+                key={el.id}
+                src={el.dataUrl}
+                alt="Fragment source préservé"
+                title={`Fragment visuel préservé (confiance OCR : ${Math.round((el.confidence || 0.8) * 100)}%)`}
+                style={{
+                  position: "absolute",
+                  left: el.bounds.x,
+                  top: el.bounds.y,
+                  width: el.bounds.width,
+                  height: el.bounds.height,
+                  objectFit: "fill",
+                  zIndex: 5,
+                  pointerEvents: "none",
+                }}
+              />
+            );
+          } 
 
           if (el.kind === "table") {
             return (
