@@ -185,7 +185,7 @@ export async function loadAllProperties(): Promise<
 export interface ReconstructedInvoice {
   title: string;
   header_text: string;
-  table_text: string;
+  table_rows: string[][];
   total_amount: string;
   tva_amount: string;
   date: string;
@@ -193,9 +193,23 @@ export interface ReconstructedInvoice {
 }
 
 export async function reconstructInvoiceFromImage(
-  id: string
+  id: string,
 ): Promise<ReconstructedInvoice> {
   return await invoke<ReconstructedInvoice>("reconstruct_invoice_from_image", {
     id,
+  });
+}
+
+export async function createDocumentReplica(
+  sourceImageId: string,
+  x: number,
+  y: number,
+): Promise<ObjectaItem> {
+  return await invoke<ObjectaItem>("create_document_replica", {
+    sourceImageId,
+    newId: crypto.randomUUID(),
+    x,
+    y,
+    now: Date.now(),
   });
 }

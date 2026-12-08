@@ -437,11 +437,12 @@ pub fn load_all_properties(
     db.load_all_properties().map_err(|e| e.to_string())
 }
 
+
 #[derive(serde::Serialize)]
 pub struct ReconstructedInvoice {
     pub title: String,
     pub header_text: String,
-    pub table_text: String,
+    pub table_rows: Vec<Vec<String>>,
     pub total_amount: String,
     pub tva_amount: String,
     pub date: String,
@@ -453,7 +454,7 @@ pub async fn reconstruct_invoice_from_image(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<ReconstructedInvoice, String> {
-    let (png_bytes, props) = {
+    let png_bytes = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let items = db.load_all_objects().map_err(|e| e.to_string())?;
         let item = items
@@ -461,45 +462,119 @@ pub async fn reconstruct_invoice_from_image(
             .find(|i| i.id == id)
             .ok_or("Image introuvable")?;
         let (_mime, bytes) = db.load_blob(&item.content).map_err(|e| e.to_string())?;
-        let p = db.get_properties(&id).unwrap_or_default();
-        (bytes, p)
+        bytes
     };
 
-    let rows = tauri::async_runtime::spawn_blocking(move || {
-        extract_spatial_rows_from_png(&png_bytes).map_err(|e| format!("Erreur OCR spatial : {}", e))
+    let (rows, raw_ocr) = tauri::async_runtime::spawn_blocking(move || {
+        let spatial = extract_spatial_rows_from_png(&png_bytes)
+            .map_err(|e| format!("Erreur OCR spatial : {}", e))?;
+        let full = crate::engine::ocr::extract_text_from_png(&png_bytes).unwrap_or_default();
+        Ok::<_, String>((spatial, full))
     })
     .await
     .map_err(|e| e.to_string())??;
 
+    // Sauvegarde et analyse automatiquement les entités (prix, date, tva, réf...) dans SQLite
+    let props = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        if !raw_ocr.trim().is_empty() {
+            let _ = db.save_ocr_text(&id, &raw_ocr);
+        }
+        db.get_properties(&id).unwrap_or_default()
+    };
+
     let mut header_lines = Vec::new();
-    let mut table_lines = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut in_table = false;
 
     for row in &rows {
         let upper = row.to_uppercase();
         if upper.contains("DESCRIPTION") || (upper.contains("PRIX") && upper.contains("TOTAL")) {
             in_table = true;
-            table_lines.push(row.clone());
-            table_lines.push("------------------------------------------------------------".to_string());
+            let cols: Vec<String> = row.split('|').map(|c| c.trim().to_string()).collect();
+            table_rows.push(cols);
             continue;
         }
 
         if in_table {
             if upper.contains("PAIEMENT") || upper.contains("MERCI") || upper.contains("CONDITIONS") {
                 in_table = false;
-                header_lines.push(row.clone());
+                header_lines.push(row.replace('|', " • "));
             } else {
-                table_lines.push(row.clone());
+                let cols: Vec<String> = row.split('|').map(|c| c.trim().to_string()).collect();
+                table_rows.push(cols);
             }
         } else {
-            header_lines.push(row.clone());
+            header_lines.push(row.replace('|', " • "));
         }
     }
 
     let reference = props.get("reference").cloned().unwrap_or_default();
     let date = props.get("date").cloned().unwrap_or_default();
-    let total_amount = props.get("montant").or_else(|| props.get("prix")).cloned().unwrap_or_else(|| "0".to_string());
+    let mut total_amount = props
+        .get("montant")
+        .or_else(|| props.get("prix"))
+        .cloned()
+        .unwrap_or_else(|| "0".to_string());
     let tva_amount = props.get("tva").cloned().unwrap_or_default();
+
+    // Vérifie et complète automatiquement les montants manquants (Sous-total / Total TTC)
+    let mut sum_lines = 0.0_f64;
+    let mut tva_val = tva_amount.parse::<f64>().unwrap_or(0.0);
+
+    for r in &table_rows {
+        if r.len() >= 4 {
+            let label = r[0].to_uppercase();
+            let last_col = r.last().cloned().unwrap_or_default();
+            let num = last_col
+                .replace(['€', ' '], "")
+                .replace(',', ".")
+                .parse::<f64>()
+                .unwrap_or(0.0);
+
+            if label.contains("TVA") && num > 0.0 {
+                tva_val = num;
+            } else if !label.contains("DESCRIPTION")
+                && !label.contains("SOUS")
+                && !label.contains("TOTAL")
+                && !label.contains("TVA")
+                && num > 0.0
+            {
+                sum_lines += num;
+            }
+        }
+    }
+
+    let computed_total = if sum_lines > 0.0 {
+        sum_lines + tva_val
+    } else {
+        total_amount.parse::<f64>().unwrap_or(0.0)
+    };
+
+    if computed_total > 0.0 {
+        let formatted_total = if computed_total.fract() == 0.0 {
+            format!("{}", computed_total as i64)
+        } else {
+            format!("{:.2}", computed_total)
+        };
+        total_amount = formatted_total.clone();
+
+        // Complète la ligne TOTAL dans le tableau si la cellule de droite est vide
+        for r in &mut table_rows {
+            let row_text = r.join(" ").to_uppercase();
+            if row_text.contains("TOTAL") && !row_text.contains("SOUS") {
+                if let Some(last) = r.last_mut() {
+                    *last = format!("{} €", formatted_total);
+                }
+            }
+        }
+
+        // Sauvegarde le montant exact dans les propriétés de l'image pour =SUM(prix)
+        if let Ok(db) = state.db.lock() {
+            let _ = db.set_property(&id, "prix", &formatted_total);
+            let _ = db.set_property(&id, "montant", &formatted_total);
+        }
+    }
 
     let title = if !reference.is_empty() {
         format!("Facture {}", reference)
@@ -508,24 +583,105 @@ pub async fn reconstruct_invoice_from_image(
     };
 
     let mut header_summary = String::new();
-    if !reference.is_empty() { header_summary.push_str(&format!("Réf : {}\n", reference)); }
-    if !date.is_empty() { header_summary.push_str(&format!("Date : {}\n", date)); }
-    if let Some(email) = props.get("email") { header_summary.push_str(&format!("Email : {}\n", email)); }
-    if let Some(tel) = props.get("telephone") { header_summary.push_str(&format!("Tél : {}\n", tel)); }
-    header_summary.push_str("\n--- Détails ---\n");
+    if !reference.is_empty() {
+        header_summary.push_str(&format!("Réf : {}\n", reference));
+    }
+    if !date.is_empty() {
+        header_summary.push_str(&format!("Date : {}\n", date));
+    }
+    if let Some(email) = props.get("email") {
+        header_summary.push_str(&format!("Email : {}\n", email));
+    }
+    if let Some(tel) = props.get("telephone") {
+        header_summary.push_str(&format!("Tél : {}\n", tel));
+    }
+    if !header_summary.is_empty() {
+        header_summary.push('\n');
+    }
     header_summary.push_str(&header_lines.join("\n"));
 
     Ok(ReconstructedInvoice {
         title,
         header_text: header_summary,
-        table_text: if table_lines.is_empty() {
-            rows.join("\n")
-        } else {
-            table_lines.join("\n")
-        },
+        table_rows,
         total_amount,
         tva_amount,
         date,
         reference,
     })
+}
+
+#[tauri::command]
+pub async fn create_document_replica(
+    state: State<'_, AppState>,
+    source_image_id: String,
+    new_id: String,
+    x: f64,
+    y: f64,
+    now: i64,
+) -> Result<ObjectaItem, String> {
+    let png_bytes = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let items = db.load_all_objects().map_err(|e| e.to_string())?;
+        let item = items
+            .into_iter()
+            .find(|i| i.id == source_image_id)
+            .ok_or("Image source introuvable")?;
+        let (_mime, bytes) = db.load_blob(&item.content).map_err(|e| e.to_string())?;
+        bytes
+    };
+
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        crate::engine::replica::build_document_replica_from_png(&png_bytes)
+            .map_err(|e| format!("Erreur reconstruction document : {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Échelle d'affichage confortable sur le canvas (largeur ~ 560px)
+    let scale = if payload.canvas.width > 0.0 {
+        560.0 / payload.canvas.width
+    } else {
+        1.0
+    };
+    let display_w = (payload.canvas.width * scale).round();
+    let display_h = (payload.canvas.height * scale).round() + 26.0;
+
+    let content_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+
+    let replica_item = ObjectaItem {
+        id: new_id.clone(),
+        object_type: "document_replica".to_string(),
+        x,
+        y,
+        width: display_w,
+        height: display_h,
+        content: content_json,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_object(&replica_item).map_err(|e| e.to_string())?;
+
+    // Enregistre les métadonnées sémantiques dans `properties` (exploitable par =SUM(prix) et l'Inspecteur)
+    if !payload.metadata.invoice_number.is_empty() {
+        let _ = db.set_property(&new_id, "reference", &payload.metadata.invoice_number);
+    }
+    if !payload.metadata.date.is_empty() {
+        let _ = db.set_property(&new_id, "date", &payload.metadata.date);
+    }
+    if payload.metadata.vat > 0.0 {
+        let _ = db.set_property(&new_id, "tva", &payload.metadata.vat.to_string());
+    }
+    if payload.metadata.total > 0.0 {
+        let total_str = payload.metadata.total.to_string();
+        let _ = db.set_property(&new_id, "prix", &total_str);
+        let _ = db.set_property(&new_id, "montant", &total_str);
+    }
+
+    // Retire le prix en double de l'image source pour éviter un double comptage dans =SUM(prix)
+    let _ = db.set_property(&source_image_id, "prix", "");
+
+    Ok(replica_item)
 }

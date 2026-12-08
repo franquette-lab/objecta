@@ -8,7 +8,7 @@ use commands::object::{
     get_object_properties, list_revisions, load_all_properties, load_blob, load_objects,
     open_document, paste_clipboard_image, paste_clipboard_link, reconstruct_invoice_from_image,
     restore_revision, save_blob, save_document_as, save_object, search_objects,
-    set_object_property, AppState,
+    set_object_property, create_document_replica, AppState,
 };
 
 use std::sync::Mutex;
@@ -61,7 +61,8 @@ pub fn run() {
             restore_revision,
             export_markdown_report,
             load_all_properties,
-            reconstruct_invoice_from_image
+            reconstruct_invoice_from_image,
+            create_document_replica 
         ])
 
         .run(tauri::generate_context!())

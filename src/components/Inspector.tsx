@@ -111,7 +111,9 @@ export const Inspector: React.FC<InspectorProps> = ({
                 ? "ƒx Inspecteur Formule"
                 : selectedItem.object_type === "link"
                   ? "🔗 Inspecteur Lien"
-                  : "📝 Inspecteur Texte"}
+                  : selectedItem.object_type === "document_replica"
+                    ? "📄 Inspecteur Document"
+                    : "📝 Inspecteur Texte"}
         </strong>
         <button
           onClick={onClose}

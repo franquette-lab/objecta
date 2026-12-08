@@ -7,6 +7,8 @@ import { getObjectOcr, searchObjects } from "../services/tauriApi";
 import { Inspector } from "../components/Inspector";
 import { HistoryPanel } from "../components/HistoryPanel";
 import { FormulaObject } from "../objects/FormulaObject";
+import { TableObject } from "../objects/TableObject";
+import { DocumentReplicaObject } from "../objects/DocumentReplicaObject";
 
 interface InfiniteCanvasProps {
   items: ObjectaItem[];
@@ -642,7 +644,13 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                         ? "🖼️ Image"
                         : item.object_type === "link"
                           ? "🔗 Lien"
-                          : "⠿ Texte"}
+                          : item.object_type === "table"
+                            ? "📊 Tableau"
+                            : item.object_type === "formula"
+                              ? "ƒx Formule"
+                              : item.object_type === "document_replica"
+                                ? "📄 Document vivant"
+                                : "⠿ Texte"}
                     </span>
 
                     <div
@@ -691,7 +699,6 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       >
                         🔗
                       </button>
-
                       <button
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
@@ -748,6 +755,36 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                             {
                               ...item,
                               content: newFormula,
+                              updated_at: Date.now(),
+                            },
+                          ])
+                        }
+                      />
+                    </div>
+                  ) : item.object_type === "table" ? (
+                    <div style={{ width: "100%", height: "calc(100% - 22px)" }}>
+                      <TableObject
+                        content={item.content}
+                        onChange={(newJson) =>
+                          onUpdateItems([
+                            {
+                              ...item,
+                              content: newJson,
+                              updated_at: Date.now(),
+                            },
+                          ])
+                        }
+                      />
+                    </div>
+                  ) : item.object_type === "document_replica" ? (
+                    <div style={{ width: "100%", height: "calc(100% - 22px)" }}>
+                      <DocumentReplicaObject
+                        content={item.content}
+                        onChange={(newJson) =>
+                          onUpdateItems([
+                            {
+                              ...item,
+                              content: newJson,
                               updated_at: Date.now(),
                             },
                           ])

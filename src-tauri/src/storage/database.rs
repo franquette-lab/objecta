@@ -109,7 +109,7 @@ impl ObjectaDatabase {
 
         // Mise à jour de l'index de recherche plein texte uniquement pour les blocs texte
         // (pour ne pas écraser le texte OCR des images lorsqu'on les déplace ou redimensionne)
-        if item.object_type == "text" || item.object_type == "link" {
+        if item.object_type == "text" || item.object_type == "link" || item.object_type == "table   " || item.object_type == "document_replica" {
             self.conn
                 .execute("DELETE FROM objects_fts WHERE id = ?1", params![item.id])?;
             self.conn.execute(
