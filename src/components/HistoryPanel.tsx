@@ -45,7 +45,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
   const handleRestore = async (rev: DocumentRevision) => {
     const confirmed = window.confirm(
-      `Restaurer la version « ${rev.label} » (${rev.item_count} objets) ?\nPensez à enregistrer votre état actuel avant si besoin.`
+      `Restaurer la version « ${rev.label} » (${rev.item_count} objets) ?\nPensez à enregistrer votre état actuel avant si besoin.`,
     );
     if (!confirmed) return;
 
@@ -59,6 +59,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
   return (
     <aside
+      className="objecta-history"
       onMouseDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       style={{
@@ -151,7 +152,14 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
         }}
       >
         {revisions.length === 0 ? (
-          <div style={{ fontSize: 12, color: "#64748b", textAlign: "center", marginTop: 20 }}>
+          <div
+            style={{
+              fontSize: 12,
+              color: "#64748b",
+              textAlign: "center",
+              marginTop: 20,
+            }}
+          >
             Aucune révision enregistrée dans ce fichier .objecta.
           </div>
         ) : (

@@ -1,0 +1,55 @@
+@page {
+  margin: 0;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0 !important;
+    overflow: hidden !important;
+  }
+
+  .objecta-canvas {
+    width: 100vw !important;
+    height: 100vh !important;
+    overflow: hidden !important;
+    background: #fff !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .objecta-toolbar,
+  .objecta-search,
+  .objecta-inspector,
+  .objecta-history,
+  .objecta-object-chrome,
+  .objecta-resize-handle {
+    display: none !important;
+  }
+
+  .objecta-object > div:not(.objecta-object-chrome),
+  .objecta-object > textarea {
+    height: 100% !important;
+  }
+
+  .objecta-object {
+    border: 0 !important;
+    outline: none !important;
+    box-shadow: none !important;
+  }
+
+  .objecta-group-frame {
+    border: 0 !important;
+    outline: none !important;
+    background: transparent !important;
+  }
+
+  .objecta-object * {
+    outline: none !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}

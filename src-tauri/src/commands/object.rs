@@ -2,6 +2,7 @@ use crate::models::object::ObjectaItem;
 use crate::storage::database::{DocumentRevision, ObjectaDatabase};
 use arboard::Clipboard;
 use image::{ImageBuffer, RgbaImage};
+use serde::Serialize;
 use std::io::Cursor;
 use std::sync::Mutex;
 use tauri::State;
@@ -12,6 +13,13 @@ use std::path::PathBuf;
 pub struct AppState {
     pub db: Mutex<ObjectaDatabase>,
     pub current_path: Mutex<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedDocumentReplica {
+    pub items: Vec<ObjectaItem>,
+    pub diagnostics: crate::engine::replica::ReconstructionDiagnostics,
 }
 
 #[tauri::command]
@@ -619,7 +627,7 @@ pub async fn create_document_replica(
     x: f64,
     y: f64,
     now: i64,
-) -> Result<Vec<ObjectaItem>, String> {
+) -> Result<CreatedDocumentReplica, String> {
     let png_bytes = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let items = db.load_all_objects().map_err(|e| e.to_string())?;
@@ -631,12 +639,14 @@ pub async fn create_document_replica(
         bytes
     };
 
-    let decomposed = tauri::async_runtime::spawn_blocking(move || {
+    let decomposition = tauri::async_runtime::spawn_blocking(move || {
         crate::engine::replica::decompose_image_to_objects(&png_bytes, x, y)
             .map_err(|e| format!("Erreur décomposition document : {}", e))
     })
     .await
     .map_err(|e| e.to_string())??;
+    let decomposed = decomposition.items;
+    let diagnostics = decomposition.diagnostics;
 
     // Génère un identifiant unique persistant pour chaque objet et sous-groupe
     let mut id_map = std::collections::HashMap::new();
@@ -672,5 +682,5 @@ pub async fn create_document_replica(
         created_items.push(obj);
     }
 
-    Ok(created_items)
+    Ok(CreatedDocumentReplica { items: created_items, diagnostics })
 }

@@ -19,6 +19,8 @@ interface LayoutItem {
     underline: boolean;
     color: string;
     align: "left" | "center" | "right";
+    lineHeight?: number;
+    letterSpacing?: number;
     fill?: string;
     border?: string;
   };
@@ -155,7 +157,7 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                 }}
               />
             );
-          } 
+          }
 
           if (el.kind === "table") {
             return (
@@ -180,6 +182,8 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                     tableLayout: "fixed",
                     fontFamily: el.style.fontFamily,
                     fontSize: el.style.fontSize,
+                    lineHeight: el.style.lineHeight,
+                    letterSpacing: el.style.letterSpacing,
                     color: el.style.color,
                   }}
                 >
@@ -329,9 +333,14 @@ export const DocumentReplicaObject: React.FC<DocumentReplicaObjectProps> = ({
                 top: el.bounds.y,
                 minWidth: el.bounds.width,
                 minHeight: el.bounds.height,
+                width: el.bounds.width,
+                height: el.bounds.height,
+                boxSizing: "border-box",
                 fontFamily: el.style.fontFamily,
                 fontSize: el.style.fontSize,
                 fontWeight: el.style.fontWeight,
+                lineHeight: el.style.lineHeight,
+                letterSpacing: el.style.letterSpacing,
                 fontStyle: el.style.italic ? "italic" : "normal",
                 textDecoration: el.style.underline ? "underline" : "none",
                 color: el.style.color,

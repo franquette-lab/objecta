@@ -162,12 +162,9 @@ export async function exportReportDialog(
       ?.replace(/\.objecta$/i, "") || "rapport-objecta";
 
   const selectedPath = await save({
-    title: "Exporter le rapport Objecta",
-    defaultPath: `${baseName}-rapport.pdf`,
-    filters: [
-      { name: "Document PDF (*.pdf)", extensions: ["pdf"] },
-      { name: "Document Markdown (*.md)", extensions: ["md"] },
-    ],
+    title: "Exporter le rapport Objecta en Markdown",
+    defaultPath: `${baseName}-rapport.md`,
+    filters: [{ name: "Document Markdown (*.md)", extensions: ["md"] }],
   });
   if (!selectedPath) return null;
 
@@ -192,6 +189,21 @@ export interface ReconstructedInvoice {
   reference: string;
 }
 
+export interface ReconstructionDiagnostics {
+  ocrBlocks: number;
+  displayedBlocks: number;
+  renderedObjectBlocks: number;
+  extractedText: string;
+  displayedText: string;
+  recoveredLines: string[];
+  missingLines: string[];
+}
+
+export interface CreatedDocumentReplica {
+  items: ObjectaItem[];
+  diagnostics: ReconstructionDiagnostics;
+}
+
 export async function reconstructInvoiceFromImage(
   id: string,
 ): Promise<ReconstructedInvoice> {
@@ -204,8 +216,8 @@ export async function createDocumentReplica(
   sourceImageId: string,
   x: number,
   y: number,
-): Promise<ObjectaItem> {
-  return await invoke<ObjectaItem>("create_document_replica", {
+): Promise<CreatedDocumentReplica> {
+  return await invoke<CreatedDocumentReplica>("create_document_replica", {
     sourceImageId,
     newId: crypto.randomUUID(),
     x,

@@ -3,9 +3,14 @@ import React from "react";
 interface TableObjectProps {
   content: string;
   onChange: (newContent: string) => void;
+  isEditable: boolean;
 }
 
-export const TableObject: React.FC<TableObjectProps> = ({ content, onChange }) => {
+export const TableObject: React.FC<TableObjectProps> = ({
+  content,
+  onChange,
+  isEditable,
+}) => {
   let rows: string[][] = [
     ["Colonne 1", "Colonne 2", "Colonne 3"],
     ["", "", ""],
@@ -30,7 +35,7 @@ export const TableObject: React.FC<TableObjectProps> = ({ content, onChange }) =
 
   const handleCellChange = (rIdx: number, cIdx: number, val: string) => {
     const updated = normalizedRows.map((row, ri) =>
-      ri === rIdx ? row.map((cell, ci) => (ci === cIdx ? val : cell)) : row
+      ri === rIdx ? row.map((cell, ci) => (ci === cIdx ? val : cell)) : row,
     );
     onChange(JSON.stringify(updated));
   };
@@ -87,6 +92,14 @@ export const TableObject: React.FC<TableObjectProps> = ({ content, onChange }) =
                       <input
                         type="text"
                         value={cell}
+                        readOnly={!isEditable}
+                        onDoubleClick={() => {
+                          if (!isEditable) {
+                            (
+                              document.activeElement as HTMLElement | null
+                            )?.blur();
+                          }
+                        }}
                         onMouseDown={(e) => e.stopPropagation()}
                         onChange={(e) =>
                           handleCellChange(rIdx, cIdx, e.target.value)
@@ -113,32 +126,34 @@ export const TableObject: React.FC<TableObjectProps> = ({ content, onChange }) =
       </div>
 
       {/* Barre inférieure du tableau */}
-      <div
-        style={{
-          height: 24,
-          background: "#f8fafc",
-          borderTop: "1px solid #e2e8f0",
-          display: "flex",
-          gap: 6,
-          alignItems: "center",
-          padding: "0 8px",
-        }}
-      >
-        <button
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={handleAddRow}
-          style={miniBtnStyle}
+      {isEditable && (
+        <div
+          style={{
+            height: 24,
+            background: "#f8fafc",
+            borderTop: "1px solid #e2e8f0",
+            display: "flex",
+            gap: 6,
+            alignItems: "center",
+            padding: "0 8px",
+          }}
         >
-          + Ligne
-        </button>
-        <button
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={handleAddCol}
-          style={miniBtnStyle}
-        >
-          + Colonne
-        </button>
-      </div>
+          <button
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={handleAddRow}
+            style={miniBtnStyle}
+          >
+            + Ligne
+          </button>
+          <button
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={handleAddCol}
+            style={miniBtnStyle}
+          >
+            + Colonne
+          </button>
+        </div>
+      )}
     </div>
   );
 };

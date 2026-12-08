@@ -9,6 +9,8 @@ import { HistoryPanel } from "../components/HistoryPanel";
 import { FormulaObject } from "../objects/FormulaObject";
 import { TableObject } from "../objects/TableObject";
 import { DocumentReplicaObject } from "../objects/DocumentReplicaObject";
+import { AutoTextObject, TextRenderStatus } from "../objects/AutoTextObject";
+import { ReconstructionDiagnostics } from "../services/tauriApi";
 
 interface InfiniteCanvasProps {
   items: ObjectaItem[];
@@ -27,6 +29,9 @@ interface InfiniteCanvasProps {
   onExportReport: () => void;
   onCreateFormula: () => void;
   onReconstructInvoice: (item: ObjectaItem) => void;
+  externalSelectedIds?: string[];
+  reconstructionDiagnostics?: ReconstructionDiagnostics | null;
+  diagnosticTextIds?: string[];
 }
 
 export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
@@ -46,16 +51,40 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onExportReport,
   onCreateFormula,
   onReconstructInvoice,
+  externalSelectedIds,
+  reconstructionDiagnostics,
+  diagnosticTextIds,
 }) => {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
   const [isPanning, setIsPanning] = useState(false);
+  const [viewMode, setViewMode] = useState<"document" | "edit">("document");
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
 
   // Sélection multiple pour permettre le regroupement (Ctrl + G)
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (externalSelectedIds && externalSelectedIds.length > 0) {
+      setSelectedIds(externalSelectedIds);
+      const target = items.find((item) => item.id === externalSelectedIds[0]);
+      if (target) {
+        setZoom(1);
+        setPan({
+          x: window.innerWidth / 2 - (target.x + target.width / 2),
+          y: window.innerHeight / 2 - (target.y + target.height / 2),
+        });
+      }
+    }
+  }, [externalSelectedIds]);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [resizingId, setResizingId] = useState<string | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
+  const [textRenderStatuses, setTextRenderStatuses] = useState<
+    TextRenderStatus[]
+  >([]);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [matchedIds, setMatchedIds] = useState<string[]>([]);
@@ -109,6 +138,13 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     const handleKeyDown = async (e: KeyboardEvent) => {
       const activeTag = document.activeElement?.tagName.toLowerCase();
       if (activeTag === "textarea" || activeTag === "input") return;
+
+      if (e.key === "F2") {
+        e.preventDefault();
+        setViewMode((mode) => (mode === "document" ? "edit" : "document"));
+        setEditingItemId(null);
+        return;
+      }
 
       if (e.key === "Delete" && selectedIds.length > 0) {
         selectedIds.forEach((id) => onDeleteItem(id));
@@ -200,6 +236,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
     if (e.target === e.currentTarget) {
       setSelectedIds([]);
+      setEditingItemId(null);
       setIsPanning(true);
       panStart.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
     }
@@ -215,6 +252,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
   const handleSelectItem = (e: React.MouseEvent, item: ObjectaItem) => {
     e.stopPropagation();
+    if (!selectedIds.includes(item.id)) setEditingItemId(null);
     if (e.shiftKey) {
       // Shift + Clic : ajoute ou retire de la sélection multiple
       setSelectedIds((prev) =>
@@ -238,6 +276,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
   const handleResizeMouseDown = (e: React.MouseEvent, item: ObjectaItem) => {
     e.stopPropagation();
+    setEditingItemId(null);
     setSelectedIds([item.id]);
     setResizingId(item.id);
     resizeStart.current = {
@@ -340,6 +379,21 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   const visibleItems = items.filter(
     (item) => !isHiddenByCollapsedAncestor(item.id),
   );
+  const reconstructionRenderStatuses = textRenderStatuses.filter((status) =>
+    diagnosticTextIds?.includes(status.id),
+  );
+
+  useEffect(() => {
+    const textIds = new Set(
+      items
+        .filter((item) => item.object_type === "text")
+        .map((item) => item.id),
+    );
+    setTextRenderStatuses((previous) => {
+      const next = previous.filter((status) => textIds.has(status.id));
+      return next.length === previous.length ? previous : next;
+    });
+  }, [items]);
 
   return (
     <div
@@ -352,17 +406,28 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         width: "100vw",
         height: "100vh",
         overflow: "hidden",
-        backgroundColor: "#f8fafc",
-        backgroundImage: "radial-gradient(#cbd5e1 1px, transparent 1px)",
+        backgroundColor: viewMode === "document" ? "#ffffff" : "#f8fafc",
+        backgroundImage:
+          viewMode === "document"
+            ? "none"
+            : "radial-gradient(#cbd5e1 1px, transparent 1px)",
         backgroundSize: `${24 * zoom}px ${24 * zoom}px`,
         backgroundPosition: `${pan.x}px ${pan.y}px`,
-        cursor: isPanning ? "grabbing" : resizingId ? "nwse-resize" : "grab",
+        cursor: isPanning
+          ? "grabbing"
+          : resizingId
+            ? "nwse-resize"
+            : viewMode === "edit"
+              ? "grab"
+              : "default",
         position: "relative",
         userSelect: "none",
       }}
+      className="objecta-canvas"
     >
       {/* Barre supérieure gauche */}
       <div
+        className="objecta-toolbar"
         style={{
           position: "fixed",
           top: 16,
@@ -411,7 +476,34 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
           🕰️ Historique
         </button>
         <button onClick={onExportReport} style={toolbarBtnStyle}>
-          📑 Exporter rapport
+          📑 Rapport Markdown
+        </button>
+        {reconstructionDiagnostics && (
+          <button
+            onClick={() => setIsDiagnosticsOpen((open) => !open)}
+            style={toolbarBtnStyle}
+            aria-pressed={isDiagnosticsOpen}
+          >
+            🧪 Diagnostic OCR
+          </button>
+        )}
+        <button onClick={() => window.print()} style={toolbarBtnStyle}>
+          🖨️ Imprimer / PDF
+        </button>
+        <button
+          onClick={() => {
+            setViewMode((mode) => (mode === "document" ? "edit" : "document"));
+            setEditingItemId(null);
+          }}
+          title="Basculer entre Document et Édition technique (F2)"
+          aria-pressed={viewMode === "edit"}
+          style={{
+            ...toolbarBtnStyle,
+            background: viewMode === "edit" ? "#dbeafe" : "#f8fafc",
+            borderColor: viewMode === "edit" ? "#60a5fa" : "#cbd5e1",
+          }}
+        >
+          {viewMode === "document" ? "📄 Document" : "🛠️ Édition"}
         </button>
 
         <button onClick={() => onCreateFormula()} style={toolbarBtnStyle}>
@@ -453,6 +545,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
       {/* Barre de recherche plein texte en haut à droite */}
       <div
+        className="objecta-search"
         style={{
           position: "fixed",
           top: 16,
@@ -540,11 +633,16 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       >
         {visibleItems.map((item) => {
           const isSelected = selectedIds.includes(item.id);
-          const isSearchActive = searchQuery.trim().length > 0;
-          const isMatch = matchedIds.includes(item.id);
           const isGroup = item.object_type === "group";
           const isCollapsed = propertiesMap[item.id]?.is_collapsed === "true";
           const depth = getDepth(item.id);
+          const isEditing = editingItemId === item.id;
+          const showObjectChrome =
+            viewMode === "edit" ||
+            isSelected ||
+            hoveredId === item.id ||
+            isEditing;
+          const isEditable = viewMode === "edit" || isEditing;
 
           // Les groupes sont placés derrière leurs enfants, tout en respectant l'imbrication
           const zIndex = isGroup ? 1 + depth : 20 + depth;
@@ -553,35 +651,49 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
             <div
               key={item.id}
               onMouseDown={(e) => handleSelectItem(e, item)}
+              onClick={(e) => handleSelectItem(e, item)}
+              onMouseEnter={() => setHoveredId(item.id)}
+              onMouseLeave={() =>
+                setHoveredId((id) => (id === item.id ? null : id))
+              }
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setSelectedIds((ids) =>
+                  ids.includes(item.id) ? ids : [item.id],
+                );
+                setEditingItemId(item.id);
+              }}
               style={{
                 position: "absolute",
                 left: item.x,
                 top: item.y,
-                width: isGroup && isCollapsed ? 250 : item.width,
-                height: isGroup && isCollapsed ? 68 : item.height,
+                width:
+                  isGroup && isCollapsed
+                    ? 250
+                    : item.object_type === "text"
+                      ? Math.max(item.width, 120)
+                      : item.width,
+                height:
+                  isGroup && isCollapsed
+                    ? 68
+                    : item.object_type === "text"
+                      ? Math.max(item.height, 20)
+                      : item.height,
                 zIndex,
-                background: isGroup ? "transparent" : "white",
-                opacity: isSearchActive && !isMatch ? 0.3 : 1,
-                border: isGroup
-                  ? "none"
-                  : isMatch
-                    ? "3px solid #f59e0b"
-                    : isSelected
-                      ? "2px solid #3b82f6"
-                      : "1px solid #cbd5e1",
+                background:
+                  isGroup || item.object_type === "text"
+                    ? "transparent"
+                    : "white",
+                outline:
+                  showObjectChrome && !isGroup ? "2px solid #3b82f6" : "none",
                 borderRadius: 8,
-                boxShadow: isGroup
-                  ? "none"
-                  : isMatch
-                    ? "0 0 24px rgba(245,158,11,0.45)"
-                    : isSelected
-                      ? "0 8px 20px rgba(59,130,246,0.18)"
-                      : "0 4px 12px rgba(0,0,0,0.06)",
+                boxShadow: "none",
                 display: "flex",
                 flexDirection: "column",
                 boxSizing: "border-box",
                 transition: "opacity 0.15s ease",
               }}
+              className="objecta-object"
             >
               {isGroup ? (
                 /* Rendu spécifique d'un Groupe Intelligent */
@@ -591,7 +703,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                     width: "100%",
                     height: "100%",
                     cursor: "move",
-                    outline: isSelected ? "2px solid #2563eb" : "none",
+                    outline: "none",
                     borderRadius: 10,
                   }}
                 >
@@ -603,6 +715,8 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       ).length
                     }
                     isCollapsed={isCollapsed}
+                    chromeVisible={showObjectChrome}
+                    editable={isEditable}
                     onToggleCollapse={() =>
                       onUpdateProperty(
                         item.id,
@@ -624,9 +738,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                   <div
                     onMouseDown={(e) => handleItemMouseDown(e, item)}
                     style={{
-                      height: 22,
+                      height:
+                        showObjectChrome && item.object_type !== "text"
+                          ? 22
+                          : 0,
+                      overflow: "hidden",
                       background: isSelected ? "#eff6ff" : "#f1f5f9",
-                      borderBottom: "1px solid #e2e8f0",
+                      borderBottom: showObjectChrome
+                        ? "1px solid #e2e8f0"
+                        : "none",
                       borderTopLeftRadius: 6,
                       borderTopRightRadius: 6,
                       cursor: "move",
@@ -638,6 +758,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       color: isSelected ? "#1d4ed8" : "#64748b",
                       flexShrink: 0,
                     }}
+                    className="objecta-object-chrome"
                   >
                     <span>
                       {item.object_type === "image"
@@ -729,14 +850,19 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                     <div
                       style={{
                         width: "100%",
-                        height: "calc(100% - 22px)",
+                        height: showObjectChrome ? "calc(100% - 22px)" : "100%",
                         overflow: "hidden",
                       }}
                     >
                       <ImageObject blobId={item.content} />
                     </div>
                   ) : item.object_type === "link" ? (
-                    <div style={{ width: "100%", height: "calc(100% - 22px)" }}>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: showObjectChrome ? "calc(100% - 22px)" : "100%",
+                      }}
+                    >
                       <LinkObject
                         content={item.content}
                         onJumpToInternalObject={(targetId) =>
@@ -745,7 +871,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       />
                     </div>
                   ) : item.object_type === "formula" ? (
-                    <div style={{ width: "100%", height: "calc(100% - 22px)" }}>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: showObjectChrome ? "calc(100% - 22px)" : "100%",
+                      }}
+                    >
                       <FormulaObject
                         item={item}
                         items={items}
@@ -762,9 +893,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       />
                     </div>
                   ) : item.object_type === "table" ? (
-                    <div style={{ width: "100%", height: "calc(100% - 22px)" }}>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: showObjectChrome ? "calc(100% - 22px)" : "100%",
+                      }}
+                    >
                       <TableObject
                         content={item.content}
+                        isEditable={isEditable}
                         onChange={(newJson) =>
                           onUpdateItems([
                             {
@@ -777,7 +914,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       />
                     </div>
                   ) : item.object_type === "document_replica" ? (
-                    <div style={{ width: "100%", height: "calc(100% - 22px)" }}>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: showObjectChrome ? "calc(100% - 22px)" : "100%",
+                      }}
+                    >
                       <DocumentReplicaObject
                         content={item.content}
                         onChange={(newJson) =>
@@ -791,6 +933,40 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                         }
                       />
                     </div>
+                  ) : item.object_type === "text" ? (
+                    <AutoTextObject
+                      item={item}
+                      isEditable={isEditable}
+                      viewportKey={`${pan.x}:${pan.y}:${zoom}`}
+                      onChange={(content) =>
+                        onUpdateItems([
+                          { ...item, content, updated_at: Date.now() },
+                        ])
+                      }
+                      onAutoSize={(width, height) =>
+                        onUpdateItems([
+                          { ...item, width, height, updated_at: Date.now() },
+                        ])
+                      }
+                      onRenderStatus={(status) =>
+                        setTextRenderStatuses((previous) => {
+                          const existing = previous.find(
+                            (entry) => entry.id === status.id,
+                          );
+                          if (
+                            existing &&
+                            JSON.stringify(existing) === JSON.stringify(status)
+                          )
+                            return previous;
+                          return [
+                            ...previous.filter(
+                              (entry) => entry.id !== status.id,
+                            ),
+                            status,
+                          ];
+                        })
+                      }
+                    />
                   ) : (
                     <textarea
                       value={item.content}
@@ -806,16 +982,32 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                       placeholder="Écrivez ici..."
                       style={{
                         width: "100%",
-                        height: "calc(100% - 22px)",
+                        height: showObjectChrome ? "calc(100% - 22px)" : "100%",
                         border: "none",
                         outline: "none",
                         resize: "none",
-                        padding: 10,
+                        padding:
+                          item.object_type === "text" && !showObjectChrome
+                            ? 0
+                            : 10,
                         fontSize: 14,
                         fontFamily: "inherit",
+                        color: "inherit",
+                        background: "transparent",
                         borderBottomLeftRadius: 6,
                         borderBottomRightRadius: 6,
                         boxSizing: "border-box",
+                        cursor: isEditable ? "text" : "default",
+                      }}
+                      readOnly={!isEditable}
+                      onBlur={() => {
+                        if (viewMode === "document") setEditingItemId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape" && viewMode === "document") {
+                          setEditingItemId(null);
+                          (e.currentTarget as HTMLTextAreaElement).blur();
+                        }
                       }}
                     />
                   )}
@@ -832,13 +1024,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                     bottom: -5,
                     width: 12,
                     height: 12,
-                    background: isSelected ? "#3b82f6" : "#94a3b8",
+                    background: "#3b82f6",
                     border: "2px solid white",
                     borderRadius: 3,
                     cursor: "nwse-resize",
                     boxShadow: "0 1px 3px rgba(0,0,0,0.2)",
                     zIndex: 30,
                   }}
+                  className="objecta-resize-handle"
+                  hidden={!showObjectChrome}
                 />
               )}
             </div>
@@ -847,12 +1041,14 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       </div>
 
       {/* Panneau latéral Inspecteur */}
-      <Inspector
-        selectedItem={singleSelectedItem}
-        onClose={() => setSelectedIds([])}
-        onCreateTextFromOcr={(x, y, text) => onCreateItem(x, y, text)}
-        onReconstructInvoice={onReconstructInvoice}
-      />
+      {viewMode === "edit" && (
+        <Inspector
+          selectedItem={singleSelectedItem}
+          onClose={() => setSelectedIds([])}
+          onCreateTextFromOcr={(x, y, text) => onCreateItem(x, y, text)}
+          onReconstructInvoice={onReconstructInvoice}
+        />
+      )}
 
       {/* Panneau latéral Historique (Time Machine) */}
       <HistoryPanel
@@ -863,6 +1059,134 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
           onRestoreDocument(restoredItems);
         }}
       />
+
+      {isDiagnosticsOpen && reconstructionDiagnostics && (
+        <aside
+          onMouseDown={(event) => event.stopPropagation()}
+          onWheel={(event) => event.stopPropagation()}
+          style={{
+            position: "fixed",
+            right: 16,
+            top: 68,
+            bottom: 16,
+            width: 380,
+            maxWidth: "calc(100vw - 32px)",
+            zIndex: 120,
+            overflow: "auto",
+            padding: 16,
+            border: "1px solid #cbd5e1",
+            borderRadius: 10,
+            background: "#fff",
+            color: "#1e293b",
+            boxShadow: "0 8px 24px rgba(0,0,0,.14)",
+            fontSize: 12,
+          }}
+        >
+          <div
+            style={{ display: "flex", justifyContent: "space-between", gap: 8 }}
+          >
+            <strong>Diagnostic de reconstruction OCR</strong>
+            <button
+              onClick={() => setIsDiagnosticsOpen(false)}
+              aria-label="Fermer"
+            >
+              ✕
+            </button>
+          </div>
+          <p>
+            Blocs OCR : <strong>{reconstructionDiagnostics.ocrBlocks}</strong> ·
+            Blocs texte rendus :{" "}
+            <strong>{reconstructionDiagnostics.displayedBlocks}</strong>
+          </p>
+          {reconstructionDiagnostics.ocrBlocks !==
+            reconstructionDiagnostics.displayedBlocks && (
+            <p style={{ color: "#b45309", fontWeight: 600 }}>
+              Écart détecté entre blocs OCR et blocs affichés.
+            </p>
+          )}
+          <p>
+            TextObjects reconstruits inspectés :{" "}
+            {reconstructionRenderStatuses.length} · Erreurs :{" "}
+            {
+              reconstructionRenderStatuses.filter((status) => !status.visible)
+                .length
+            }
+          </p>
+          <p>
+            Blocs/lignes Objecta rendus :{" "}
+            {reconstructionDiagnostics.renderedObjectBlocks}
+          </p>
+          <p>
+            Polices prêtes :{" "}
+            {
+              reconstructionRenderStatuses.filter((status) => status.fontReady)
+                .length
+            }
+            /{reconstructionRenderStatuses.length}
+          </p>
+          {reconstructionDiagnostics.recoveredLines.length > 0 && (
+            <details open>
+              <summary>
+                Lignes récupérées automatiquement (
+                {reconstructionDiagnostics.recoveredLines.length})
+              </summary>
+              <pre style={diagnosticTextStyle}>
+                {reconstructionDiagnostics.recoveredLines.join("\n")}
+              </pre>
+            </details>
+          )}
+          {reconstructionDiagnostics.missingLines.length > 0 && (
+            <details open>
+              <summary>
+                Lignes toujours manquantes (
+                {reconstructionDiagnostics.missingLines.length})
+              </summary>
+              <pre style={diagnosticTextStyle}>
+                {reconstructionDiagnostics.missingLines.join("\n")}
+              </pre>
+            </details>
+          )}
+          <details>
+            <summary>Texte OCR extrait</summary>
+            <pre style={diagnosticTextStyle}>
+              {reconstructionDiagnostics.extractedText ||
+                "Aucun texte OCR détecté."}
+            </pre>
+          </details>
+          <details>
+            <summary>Texte transmis au rendu</summary>
+            <pre style={diagnosticTextStyle}>
+              {reconstructionDiagnostics.displayedText ||
+                "Aucun texte transmis."}
+            </pre>
+          </details>
+          <details>
+            <summary>Texte actuellement rendu dans les TextObjects</summary>
+            <pre style={diagnosticTextStyle}>
+              {reconstructionRenderStatuses
+                .map((status) => status.displayedText)
+                .filter(Boolean)
+                .join("\n") || "Aucun TextObject mesuré."}
+            </pre>
+          </details>
+          {reconstructionRenderStatuses.some((status) => !status.visible) && (
+            <details open>
+              <summary>Erreurs de rendu détectées</summary>
+              <ul>
+                {reconstructionRenderStatuses
+                  .filter((status) => !status.visible)
+                  .map((status) => (
+                    <li key={status.id}>
+                      {status.id}: {status.width}×{status.height},{" "}
+                      {status.color}, opacité {status.opacity}, police{" "}
+                      {status.fontReady ? "chargée" : "secours"}
+                    </li>
+                  ))}
+              </ul>
+            </details>
+          )}
+        </aside>
+      )}
     </div>
   );
 };
@@ -880,4 +1204,15 @@ const toolbarBtnStyle: React.CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   gap: 5,
+};
+
+const diagnosticTextStyle: React.CSSProperties = {
+  whiteSpace: "pre-wrap",
+  overflowWrap: "anywhere",
+  maxHeight: 220,
+  overflow: "auto",
+  padding: 8,
+  background: "#f8fafc",
+  border: "1px solid #e2e8f0",
+  borderRadius: 6,
 };

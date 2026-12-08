@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { InfiniteCanvas } from "./canvas/InfiniteCanvas";
+import { listen } from "@tauri-apps/api/event";
 
 import {
   createDocumentReplica,
@@ -15,10 +16,12 @@ import {
   saveDocumentAsDialog,
   saveObject,
   setObjectProperty,
+  ReconstructionDiagnostics,
 } from "./services/tauriApi";
 
 import { ObjectaItem } from "./types/objecta";
 import "./App.css";
+import "./print.css";
 
 function App() {
   const [items, setItems] = useState<ObjectaItem[]>([]);
@@ -26,6 +29,27 @@ function App() {
     Record<string, Record<string, string>>
   >({});
   const [currentFilePath, setCurrentFilePath] = useState<string>("");
+
+  const [autoSelectedIds, setAutoSelectedIds] = useState<string[]>([]);
+  const [reconstructionDiagnostics, setReconstructionDiagnostics] =
+    useState<ReconstructionDiagnostics | null>(null);
+  const [diagnosticTextIds, setDiagnosticTextIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    const unlistenPromise = listen<string>(
+      "document-reconstructed",
+      async (event) => {
+        await refreshAllData();
+        if (event.payload) {
+          setAutoSelectedIds([event.payload]);
+        }
+      },
+    );
+
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
 
   const refreshAllData = async () => {
     try {
@@ -221,6 +245,8 @@ function App() {
         setCurrentFilePath(res.path);
         setItems(res.items);
         setPropertiesMap({});
+        setReconstructionDiagnostics(null);
+        setDiagnosticTextIds([]);
       }
     } catch (err) {
       alert("Erreur création document : " + String(err));
@@ -233,6 +259,8 @@ function App() {
       if (res) {
         setItems([]);
         setCurrentFilePath(res.path);
+        setReconstructionDiagnostics(null);
+        setDiagnosticTextIds([]);
         const loadedProps = await loadAllProperties();
         setPropertiesMap(loadedProps);
         setTimeout(() => setItems(res.items), 10);
@@ -289,17 +317,36 @@ function App() {
     try {
       const replica = await createDocumentReplica(
         sourceImage.id,
-        sourceImage.x + sourceImage.width + 40,
+        sourceImage.x + sourceImage.width + 50,
         sourceImage.y,
       );
-      setItems((prev) => [...prev, replica]);
+      const newObjects = replica.items;
+      setReconstructionDiagnostics(replica.diagnostics);
+      setDiagnosticTextIds(
+        newObjects
+          .filter((item) => item.object_type === "text")
+          .map((item) => item.id),
+      );
+
+      // 1. Ajoute immédiatement les nouveaux objets à l'état React
+      setItems((prev) => [...prev, ...newObjects]);
+
+      // 2. Recharge les propriétés (relations parent_id des groupes)
       const updatedProps = await loadAllProperties();
       setPropertiesMap(updatedProps);
+
+      // 3. Trouve le groupe racine généré (celui qui n'a pas de parent_id) et le sélectionne
+      const rootGroup = newObjects.find(
+        (obj) =>
+          obj.object_type === "group" && !updatedProps[obj.id]?.parent_id,
+      );
+      if (rootGroup) {
+        setAutoSelectedIds([rootGroup.id]);
+      }
     } catch (err) {
-      alert("Erreur conversion en document vivant : " + String(err));
+      alert("Erreur lors de la reconstitution : " + String(err));
     }
   };
-
   return (
     <InfiniteCanvas
       items={items}
@@ -322,6 +369,9 @@ function App() {
       onExportReport={handleExportReport}
       onCreateFormula={handleCreateFormula}
       onReconstructInvoice={handleReconstructInvoice}
+      externalSelectedIds={autoSelectedIds}
+      reconstructionDiagnostics={reconstructionDiagnostics}
+      diagnosticTextIds={diagnosticTextIds}
     />
   );
 }

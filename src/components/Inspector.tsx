@@ -70,6 +70,7 @@ export const Inspector: React.FC<InspectorProps> = ({
 
   return (
     <aside
+      className="objecta-inspector"
       onMouseDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       style={{
